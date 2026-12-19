@@ -4,20 +4,23 @@
 
 static constexpr DWORD VK_HEADLIGHT_KEY = 0x48;  // keyboard H
 static constexpr DWORD VK_STEADY_KEY = 0x4A;     // keyboard J
+static constexpr DWORD VK_BRAKE_KEY = 0x20;      // keyboard Space
 static constexpr WORD PAD_B_BIT = 0x2000;        // XINPUT_GAMEPAD_B
+static constexpr WORD PAD_A_BIT = 0x1000;        // XINPUT_GAMEPAD_A
 static constexpr WORD PAD_R3_BIT = 0x0080;       // XINPUT_GAMEPAD_RIGHT_THUMB
-static constexpr WORD PAD_NAV_OTHER_BITS = 0x100F; // XINPUT_GAMEPAD_A and d-pad
 static constexpr ULONGLONG HOLD_TOGGLE_MS = 1000; // hold this long to toggle main headlights
 static constexpr ULONGLONG MIN_FLASH_MS = 150;   // minimum momentary high-beam pulse
 
 // SET_VEHICLE_LIGHTS modes verified on build 1.0.2.1 (0 and >= 3 are rejected).
 static constexpr int LIGHTS_OFF = 1;
 static constexpr int LIGHTS_ON = 2;
+static constexpr int HEADLIGHT_MODE_MANUAL_ON = 2;
 
 // Keyboard handler only records input state; it never calls game natives.
 static std::atomic<bool> g_kbHeld{false};
 static std::atomic<bool> g_padEventHeld{false};
 static std::atomic<bool> g_jHeld{false};
+static std::atomic<bool> g_kbBrakeHeld{false};
 static std::atomic<bool> g_phoneOpen{false};
 static std::atomic<uint32_t> g_pressSeq{0};
 static std::atomic<ULONGLONG> g_pressAt{0};
@@ -41,6 +44,9 @@ static bool g_flashActive = false;
 static Entity g_flashVehicle{};
 static bool g_flashRestoreOn = false;
 static ULONGLONG g_flashMinEnd = 0;
+
+static bool g_brakeActive = false;
+static Entity g_brakeVehicle{};
 
 static void RecordPress() {
     g_pressAt.store(GetTickCount64(), std::memory_order_release);
@@ -84,11 +90,21 @@ static void OnKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL, BOOL isUpNow) {
         if (!g_phoneOpen.load(std::memory_order_acquire)) {
             g_steadyPressSeq.fetch_add(1, std::memory_order_release);
         }
+    } else if (key == VK_BRAKE_KEY) {
+        g_kbBrakeHeld.store(!isUpNow, std::memory_order_release);
     }
 }
 
 static bool Exists(Entity ent) {
     return ent.valid() && ENTITY::DOES_ENTITY_EXIST(ent);
+}
+
+static void EnsureManualHeadlightMode(Entity veh) {
+    if (!Exists(veh)) return;
+    const uint32_t mode = static_cast<uint32_t>(_UNNAMED::_0x869C1F4818C690F1(veh)) & 7u;
+    if (mode != HEADLIGHT_MODE_MANUAL_ON) {
+        VEHICLE::_0x4F5D183C846CFE99(veh, HEADLIGHT_MODE_MANUAL_ON, 0, 0);
+    }
 }
 
 static void ForceFlash(Entity veh) {
@@ -110,6 +126,14 @@ static void EndFlash() {
     g_flashActive = false;
     g_flashVehicle = Entity{};
     g_flashMinEnd = 0;
+}
+
+static void EndBrakeLights() {
+    if (g_brakeActive && Exists(g_brakeVehicle)) {
+        VEHICLE::_0x50DA6AD7E0691AF6(g_brakeVehicle, FALSE);
+    }
+    g_brakeActive = false;
+    g_brakeVehicle = Entity{};
 }
 
 static void BeginPress(Entity veh, ULONGLONG pressAt) {
@@ -163,11 +187,13 @@ static void ScriptMain() {
         VhPad pad{};
         getPadState(&pad);
         const bool padB = (pad.buttons & PAD_B_BIT) != 0;
+        const bool padA = (pad.buttons & PAD_A_BIT) != 0;
         const bool padR3 = (pad.buttons & PAD_R3_BIT) != 0;
         const bool r3Pressed = padR3 && !g_r3WasDown;
         g_r3WasDown = padR3;
-        const bool padOtherNav = (pad.buttons & PAD_NAV_OTHER_BITS) != 0;
         const bool kbH = g_kbHeld.load(std::memory_order_acquire);
+        const bool kbBrake = g_kbBrakeHeld.load(std::memory_order_acquire);
+        const bool brakeDown = padA || kbBrake;
         const bool downRaw = padB || kbH;
 
         Ped ped = PLAYER::PLAYER_PED_ID();
@@ -175,10 +201,13 @@ static void ScriptMain() {
         const bool phoneOpen = PED::IS_PED_RUNNING_MOBILE_PHONE_TASK(ped, FALSE) != FALSE;
         g_phoneOpen.store(phoneOpen, std::memory_order_release);
 
+        EnsureManualHeadlightMode(veh);
+
         if (phoneOpen) {
             if (g_flashActive) {
                 EndFlash();
             }
+            EndBrakeLights();
             g_pressActive = false;
             g_pressVehicle = Entity{};
             g_holdHandled = false;
@@ -188,9 +217,6 @@ static void ScriptMain() {
         }
         const bool down = !phoneOpen && !g_ignoreInput && downRaw;
 
-        if (veh.valid() && !phoneOpen && !g_ignoreInput && !padOtherNav) {
-            blockGameInput(VH_BLOCK_PAD_NAV);
-        }
         if (veh.valid() && !phoneOpen && !g_ignoreInput) {
             blockGameKey(VK_HEADLIGHT_KEY);
             blockGameKey(VK_STEADY_KEY);
@@ -200,9 +226,25 @@ static void ScriptMain() {
             if (g_flashActive && g_flashVehicle != veh) {
                 EndFlash();
             }
+            EndBrakeLights();
             g_lightVehicle = veh;
             g_headlightsOn = false;
             g_steadyHighBeam = false;
+        }
+
+        if (veh.valid() && !phoneOpen) {
+            if (g_brakeActive && g_brakeVehicle != veh) {
+                EndBrakeLights();
+            }
+            if (brakeDown && !g_brakeActive && Exists(veh)) {
+                g_brakeActive = true;
+                g_brakeVehicle = veh;
+                VEHICLE::_0x50DA6AD7E0691AF6(veh, TRUE);
+            } else if (!brakeDown && g_brakeActive) {
+                EndBrakeLights();
+            }
+        } else if (g_brakeActive) {
+            EndBrakeLights();
         }
 
         const uint32_t steadySeq = g_steadyPressSeq.load(std::memory_order_acquire);
@@ -282,6 +324,7 @@ static void ScriptMain() {
 
 static void OnUnload() {
     EndFlash();
+    EndBrakeLights();
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
